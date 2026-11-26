@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# ERPNext / Frappe -> OneDrive daily backup
+# https://github.com/Mohtashim-1/erpnext-onedrive-backup
+#
+# OneDrive layout:  ERP Backup/<server>/<site>/<YYYY-MM-DD>/
+#                   (database .sql.gz, site_config, public files .tgz, private files .tgz)
+#
+# Commands:
+#   erp-onedrive-backup install        install rclone, connect OneDrive, add daily cron
+#                                      (needs ONEDRIVE_TOKEN or ONEDRIVE_TOKEN_FILE the first time)
+#   erp-onedrive-backup run [site]     back up all sites (or one site) now -- this is what cron runs
+#   erp-onedrive-backup token          print a ready-to-paste install command for another server
+#   erp-onedrive-backup status         show cron entry, last log lines and today's uploads
+#   erp-onedrive-backup uninstall      remove the cron entry (keeps backups and rclone config)
+set -uo pipefail
+
+# ---------------- settings (override with env vars) ----------------
+SERVER_NAME="${SERVER_NAME:-$(hostname -s)}"           # top folder in OneDrive
+REMOTE_NAME="${REMOTE_NAME:-onedrive}"
+REMOTE_ROOT="${REMOTE_ROOT:-ERP Backup}"               # folder in "My files"
+KEEP_DAYS="${KEEP_DAYS:-30}"                           # delete OneDrive backups older than this
+CRON_TIME="${CRON_TIME:-30 1 * * *}"                   # daily 01:30 (server time)
+WORK_DIR="${WORK_DIR:-$HOME/.erp_onedrive_tmp}"        # temp staging, emptied after each site
+LOG_DIR="${LOG_DIR:-$HOME/logs}"
+INSTALLER_URL="https://raw.githubusercontent.com/Mohtashim-1/erpnext-onedrive-backup/main/install.sh"
+# -------------------------------------------------------------------
+
+SCRIPT_PATH="$(readlink -f "$0")"
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+LOG="$LOG_DIR/erp_onedrive_backup.log"
+mkdir -p "$LOG_DIR" "$WORK_DIR"
+
+log() { echo "$(date '+%F %T') $*"; }
+
+detect_benches() {
+    # A bench is a folder with sites/common_site_config.json and apps/frappe
+    if [ -f "$HOME/frappe-bench/sites/common_site_config.json" ]; then
+        echo "$HOME/frappe-bench"; return
+    fi
+    for d in "$HOME"/*/ /home/*/*/; do
+        [ -f "$d/sites/common_site_config.json" ] && [ -d "$d/apps/frappe" ] && echo "${d%/}"
+    done | sort -u | head -1
+}
+BENCH_DIRS="${BENCH_DIRS:-$(detect_benches)}"          # space separated if several benches
+
+install_rclone() {
+    local v
+    v=$(rclone version 2>/dev/null | head -1 | sed -E 's/rclone v([0-9]+)\.([0-9]+).*/\1 \2/')
+    if [ -n "$v" ] && [ "$(echo "$v" | awk '{print ($1>1 || $2>=60)}')" = "1" ]; then
+        log "rclone present: $(rclone version | head -1)"; return
+    fi
+    log "installing latest rclone into ~/.local/bin"
+    local tmp; tmp=$(mktemp -d)
+    curl -fsSL -o "$tmp/rclone.zip" https://downloads.rclone.org/rclone-current-linux-amd64.zip || return 1
+    python3 -m zipfile -e "$tmp/rclone.zip" "$tmp/" || return 1
+    mkdir -p "$HOME/.local/bin"
+    install -m 755 "$tmp"/rclone-*-linux-amd64/rclone "$HOME/.local/bin/rclone"
+    rm -rf "$tmp"
+    hash -r
+    log "installed: $(rclone version | head -1)"
+}
+
+configure_remote() {
+    if rclone listremotes 2>/dev/null | grep -qx "${REMOTE_NAME}:"; then
+        log "rclone remote '$REMOTE_NAME' already configured"
+        return
+    fi
+    if [ -z "${ONEDRIVE_TOKEN:-}" ] && [ -n "${ONEDRIVE_TOKEN_FILE:-}" ]; then
+        ONEDRIVE_TOKEN=$(cat "$ONEDRIVE_TOKEN_FILE")
+    fi
+    if [ -z "${ONEDRIVE_TOKEN:-}" ]; then
+        echo "ERROR: OneDrive is not connected on this server."
+        echo "  On a server that is already set up, run:  erp-onedrive-backup token"
+        echo "  and paste the command it prints here. (First server ever: rclone authorize \"onedrive\")"
+        return 1
+    fi
+    local args=(token "$ONEDRIVE_TOKEN")
+    if [ -n "${ONEDRIVE_DRIVE_ID:-}" ]; then
+        args+=(drive_id "$ONEDRIVE_DRIVE_ID" drive_type "${ONEDRIVE_DRIVE_TYPE:-business}")
+    else
+        # look up the drive id with the access token (works while it is < 1 hour old)
+        local at drive
+        at=$(printf '%s' "$ONEDRIVE_TOKEN" | python3 -c 'import json,sys;print(json.load(sys.stdin)["access_token"])') || return 1
+        drive=$(curl -fsS -H "Authorization: Bearer $at" 'https://graph.microsoft.com/v1.0/me/drive?$select=id,driveType' 2>/dev/null)
+        if [ -n "$drive" ]; then
+            args+=(drive_id "$(printf '%s' "$drive" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')"
+                   drive_type "$(printf '%s' "$drive" | python3 -c 'import json,sys;print(json.load(sys.stdin)["driveType"])')")
+        else
+            args+=(config_type onedrive)   # let rclone refresh the token and find the default drive
+        fi
+    fi
+    log "creating rclone remote '$REMOTE_NAME'"
+    rclone config create "$REMOTE_NAME" onedrive "${args[@]}" --non-interactive >/dev/null || return 1
+}
+
+install_cron() {
+    local line="$CRON_TIME SERVER_NAME='$SERVER_NAME' BENCH_DIRS='$BENCH_DIRS' KEEP_DAYS='$KEEP_DAYS' /bin/bash $SCRIPT_PATH run # erp-onedrive-backup"
+    ( crontab -l 2>/dev/null | grep -v '# erp-onedrive-backup'; echo "$line" ) | crontab -
+    log "cron installed: $line"
+}
+
+print_token_cmd() {
+    rclone listremotes | grep -qx "${REMOTE_NAME}:" || { echo "OneDrive is not configured on this server"; exit 1; }
+    local json
+    json=$(rclone config dump | python3 -c '
+import json,sys
+c=json.load(sys.stdin)[sys.argv[1]]
+print(json.dumps({"token":c["token"],"drive_id":c.get("drive_id",""),"drive_type":c.get("drive_type","business")}))' "$REMOTE_NAME") || exit 1
+    local token did dtype
+    token=$(printf '%s' "$json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["token"])')
+    did=$(printf '%s' "$json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["drive_id"])')
+    dtype=$(printf '%s' "$json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["drive_type"])')
+    echo "# Paste this on the new server as the frappe user (keep it secret - it grants OneDrive access):"
+    echo
+    echo "curl -fsSL $INSTALLER_URL | ONEDRIVE_TOKEN='$token' ONEDRIVE_DRIVE_ID='$did' ONEDRIVE_DRIVE_TYPE='$dtype' bash"
+}
+
+backup_site() {   # $1 bench dir, $2 site, $3 date
+    local bench="$1" site="$2" day="$3"
+    local stage="$WORK_DIR/$site"
+    local dest="$REMOTE_NAME:$REMOTE_ROOT/$SERVER_NAME/$site/$day"
+
+    rm -rf "$stage"; mkdir -p "$stage"
+    log "[$site] backup"
+    if ! (cd "$bench" && bench --site "$site" backup --with-files --compress --backup-path "$stage"); then
+        log "[$site] !! bench backup FAILED"; rm -rf "$stage"; return 1
+    fi
+    log "[$site] upload -> $dest"
+    if ! rclone move "$stage" "$dest" --transfers 4 --retries 5 --low-level-retries 20 --stats-one-line --stats 0; then
+        log "[$site] !! upload FAILED"; rm -rf "$stage"; return 1
+    fi
+    rm -rf "$stage"
+    log "[$site] OK"
+}
+
+run_backups() {
+    exec >>"$LOG" 2>&1
+    exec 9>"$WORK_DIR/.lock"
+    flock -n 9 || { log "another run in progress, exit"; exit 0; }
+
+    local only="${1:-}" day failed=() bench site
+    day=$(date +%F)
+    log "===== start server=$SERVER_NAME day=$day ====="
+
+    for bench in $BENCH_DIRS; do
+        [ -d "$bench/sites" ] || { log "!! no bench at $bench"; continue; }
+        for dir in "$bench"/sites/*/; do
+            site=$(basename "$dir")
+            [ -f "$dir/site_config.json" ] || continue
+            [ -n "$only" ] && [ "$site" != "$only" ] && continue
+            backup_site "$bench" "$site" "$day" || failed+=("$site")
+        done
+    done
+
+    log "cleanup: removing OneDrive backups older than $KEEP_DAYS days"
+    rclone delete "$REMOTE_NAME:$REMOTE_ROOT/$SERVER_NAME" --min-age "${KEEP_DAYS}d" || true
+    rclone rmdirs "$REMOTE_NAME:$REMOTE_ROOT/$SERVER_NAME" --leave-root || true
+
+    if [ ${#failed[@]} -gt 0 ]; then
+        log "===== done with FAILURES: ${failed[*]} ====="; exit 1
+    fi
+    log "===== done OK ====="
+}
+
+case "${1:-}" in
+    install)
+        [ "$(id -u)" = "0" ] && { echo "Run this as the frappe user, not root."; exit 1; }
+        [ -n "$BENCH_DIRS" ] || { echo "No frappe bench found. Set BENCH_DIRS=/path/to/frappe-bench"; exit 1; }
+        install_rclone || { echo "rclone install failed"; exit 1; }
+        configure_remote || exit 1
+        log "testing OneDrive access"
+        rclone mkdir "$REMOTE_NAME:$REMOTE_ROOT/$SERVER_NAME" || { echo "cannot write to OneDrive"; exit 1; }
+        install_cron
+        log "bench: $BENCH_DIRS"
+        log "OneDrive folder: $REMOTE_ROOT/$SERVER_NAME/<site>/<date>/"
+        log "setup complete. Log file: $LOG"
+        log "back up everything now with:  erp-onedrive-backup run   (or wait for cron)"
+        ;;
+    run)
+        shift; run_backups "${1:-}"
+        ;;
+    token)
+        print_token_cmd
+        ;;
+    status)
+        echo "cron:"; crontab -l 2>/dev/null | grep '# erp-onedrive-backup' || echo "  (not installed)"
+        echo; echo "last log lines:"; tail -5 "$LOG" 2>/dev/null
+        echo; echo "today on OneDrive:"
+        rclone lsf "$REMOTE_NAME:$REMOTE_ROOT/$SERVER_NAME" --dirs-only 2>/dev/null | while read -r s; do
+            rclone lsf "$REMOTE_NAME:$REMOTE_ROOT/$SERVER_NAME/$s$(date +%F)" >/dev/null 2>&1 \
+                && echo "  OK      $s" || echo "  missing $s"
+        done
+        ;;
+    uninstall)
+        ( crontab -l 2>/dev/null | grep -v '# erp-onedrive-backup' ) | crontab -
+        log "cron entry removed"
+        ;;
+    *)
+        sed -n '2,15p' "$SCRIPT_PATH"; exit 1
+        ;;
+esac
